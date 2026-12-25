@@ -25,30 +25,26 @@ const (
 
 // Meater denotes a Meater bluetooth temperature probe
 type Meater struct {
-	connectionStatus ConnectionStatus
-	batteryLevel     int
-
-	deviceID   string
-	deviceName string
-
-	probeInfo ProbeInfo
-
-	stateChangeHandler func(status ConnectionStatus)
-	stateChangeChan    chan ConnectionStatus
-
-	doneChan chan struct{}
-
 	btDevice                gatt.Device
+	logger                  Logger
 	btPeripheral            gatt.Peripheral
+	stateChangeHandler      func(status ConnectionStatus)
+	mqttConfig              *MQTTConfig
+	stateChangeChan         chan ConnectionStatus
+	doneChan                chan struct{}
 	btTempCharacteristic    *gatt.Characteristic
 	btBatteryCharacteristic *gatt.Characteristic
-
-	logger Logger
+	remote                  *mqttTransport
+	probeInfo               ProbeInfo
+	connectionStatus        ConnectionStatus
+	deviceID                string
+	deviceName              string
+	batteryLevel            int
+	localOption             bool
 }
 
 // New instantiates a new Meater struct, executing functional options, if any
 func New(options ...func(*Meater)) (*Meater, error) {
-
 	// Initialize a new instance of a Meater
 	f := &Meater{
 		deviceName: defaultDeviceName,
@@ -61,12 +57,17 @@ func New(options ...func(*Meater)) (*Meater, error) {
 		option(f)
 	}
 
+	if f.mqttConfig != nil {
+		return f.startMQTT()
+	}
+
 	// Initialize a new GATT device (if not provided as option)
 	if f.btDevice == nil {
 		btDevice, err := gatt.NewDevice(defaultBTClientOptions...)
 		if err != nil {
 			return nil, err
 		}
+
 		f.btDevice = btDevice
 	}
 
@@ -75,36 +76,66 @@ func New(options ...func(*Meater)) (*Meater, error) {
 
 // ConnectionStatus returns the current status of the bluetooth device
 func (f *Meater) ConnectionStatus() ConnectionStatus {
+	if f.remote != nil {
+		return f.remote.snapshot().status
+	}
+
 	return f.connectionStatus
 }
 
 // ProbeInfo returns the set of immutable information about the probe
 func (f *Meater) ProbeInfo() ProbeInfo {
+	if f.remote != nil {
+		return f.remote.snapshot().info
+	}
+
 	return f.probeInfo
 }
 
 // BatteryLevel returns the current battery level
 func (f *Meater) BatteryLevel() float64 {
-	return float64(f.batteryLevel * 10)
+	return float64(f.BatteryLevelRaw() * 10)
 }
 
 // BatteryLevelRaw returns the current battery level in its raw form
 func (f *Meater) BatteryLevelRaw() int {
+	if f.remote != nil {
+		return f.remote.snapshot().battery
+	}
+
 	return f.batteryLevel
 }
 
 // SetStateChangeHandler defines a handler function that is called upon state change
 func (f *Meater) SetStateChangeHandler(fn func(status ConnectionStatus)) {
+	if f.remote != nil {
+		f.remote.mu.Lock()
+		defer f.remote.mu.Unlock()
+	}
+
 	f.stateChangeHandler = fn
 }
 
 // SetStateChangeChannel defines a handler function that is called upon state change
 func (f *Meater) SetStateChangeChannel(ch chan ConnectionStatus) {
+	if f.remote != nil {
+		f.remote.mu.Lock()
+		defer f.remote.mu.Unlock()
+	}
+
 	f.stateChangeChan = ch
 }
 
 // ReadData extracts the current data point from the probe
 func (f *Meater) ReadData() (*DataPoint, error) {
+	if f.remote != nil {
+		s := f.remote.snapshot()
+		if s.status.State != StateConnected {
+			return nil, ErrUnavailable
+		}
+
+		return &s.point, nil
+	}
 
 	if status := f.ConnectionStatus(); status.State != StateConnected {
 		return nil, fmt.Errorf("cannot read data unless device is connected (current status: %#v)", status)
@@ -120,16 +151,20 @@ func (f *Meater) ReadData() (*DataPoint, error) {
 
 // Close terminates the connection to the device
 func (f *Meater) Close() error {
+	if f.remote != nil {
+		return f.remote.close()
+	}
+
 	close(f.doneChan)
 
 	f.btDevice.StopScanning()
+
 	return f.btDevice.RemoveAllServices()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 func (f *Meater) subscribe() error {
-
 	// Register handlers
 	f.btDevice.Handle(
 		gatt.AddPeripheralDiscovered(f.genOnPeriphDiscovered()),
@@ -167,9 +202,11 @@ func (f *Meater) onStateChanged(d gatt.Device, s gatt.State) {
 	switch s {
 	case gatt.StatePoweredOn:
 		f.setStatus(StateScanning, nil)
+
 		if err := d.Scan([]gatt.UUID{}, false); err != nil {
 			f.logger.Warnf("failed to enable initial scanning: %s", err)
 		}
+
 		return
 	case gatt.StatePoweredOff:
 		f.setStatus(StateDisconnected, nil)
@@ -183,7 +220,6 @@ func (f *Meater) onStateChanged(d gatt.Device, s gatt.State) {
 
 func (f *Meater) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Advertisement, arg3 int) {
 	return func(p gatt.Peripheral, arg2 *gatt.Advertisement, arg3 int) {
-
 		f.logger.Debugf("discovered device `%s/%s`", p.Name(), p.ID())
 
 		// Check if name and / or device ID have been overridden
@@ -197,6 +233,7 @@ func (f *Meater) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Adve
 		if err := p.Device().StopScanning(); err != nil {
 			f.logger.Warnf("failed to stop initial scanning: %s", err)
 		}
+
 		if err := p.Device().Connect(p); err != nil {
 			f.logger.Errorf("Failed to connect device `%s/%s`: %s", p.Name(), p.ID(), err)
 		}
@@ -206,7 +243,6 @@ func (f *Meater) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Adve
 }
 
 func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
-
 	if !f.thisDevice(p) {
 		return
 	}
@@ -214,6 +250,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 	f.logger.Debugf("connected peripheral `%s/%s`", p.Name(), p.ID())
 
 	f.setStatus(StateConnected, nil)
+
 	defer func() {
 		p.Device().CancelConnection(p)
 		f.setStatus(StateDisconnected, connErr)
@@ -230,9 +267,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 	}
 
 	for _, s := range ss {
-
 		if s.UUID().String() == probeInfoService {
-
 			// Discover characteristics
 			cs, err := p.DiscoverCharacteristics([]gatt.UUID{
 				gatt.MustParseUUID(probeManufacturerCharacteristic),
@@ -244,8 +279,8 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 				connErr = fmt.Errorf("failed to discover device info characteristics: %w", err)
 				return
 			}
-			for _, c := range cs {
 
+			for _, c := range cs {
 				switch c.UUID().String() {
 				case probeManufacturerCharacteristic:
 					{
@@ -254,6 +289,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 							connErr = fmt.Errorf("failed to read probe manufacturer characteristic: %w", err)
 							return
 						}
+
 						f.probeInfo.Manufacturer = string(rawData)
 					}
 				case probeModelNumberCharacteristic:
@@ -263,6 +299,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 							connErr = fmt.Errorf("failed to read probe model characteristic: %w", err)
 							return
 						}
+
 						f.probeInfo.Model = string(rawData)
 					}
 				case probeSoftwareVersionCharacteristic:
@@ -272,6 +309,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 							connErr = fmt.Errorf("failed to read probe software version characteristic: %w", err)
 							return
 						}
+
 						f.probeInfo.SoftwareVersion = string(rawData)
 					}
 				case probeFirmwareVersionCharacteristic:
@@ -282,19 +320,9 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 							return
 						}
 
-						firmwareID := strings.Split(string(rawData), "_")
-						if len(firmwareID) != 2 {
-							connErr = fmt.Errorf("failed to parse probe firmware / ID string (`%s`)", string(rawData))
+						if connErr = f.probeInfo.parseFirmware(rawData); connErr != nil {
 							return
 						}
-
-						f.probeInfo.FirmwareVersion = firmwareID[0]
-						id, err := strconv.ParseInt(firmwareID[1], 10, 64)
-						if err != nil {
-							connErr = fmt.Errorf("failed to parse numeric probe ID (`%s`)", firmwareID[1])
-							return
-						}
-						f.probeInfo.ID = int(id)
 					}
 				}
 			}
@@ -312,9 +340,9 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 				connErr = fmt.Errorf("failed to discover device data characteristics: %w", err)
 				return
 			}
+
 			for _, c := range cs {
 				if c.UUID().String() == batteryCharacteristic {
-
 					f.btBatteryCharacteristic = c
 
 					// Discover descriptors
@@ -329,6 +357,7 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 						connErr = fmt.Errorf("failed to read battery data: %w (data len: %d)", err, len(rawBatteryData))
 						return
 					}
+
 					f.batteryLevel = parseBatteryLevel(rawBatteryData)
 
 					if err := p.SetNotifyValue(c, f.receiveBatteryData); err != nil {
@@ -357,7 +386,6 @@ func (f *Meater) onPeriphConnected(p gatt.Peripheral, connErr error) {
 }
 
 func (f *Meater) onPeriphDisconnected(p gatt.Peripheral, err error) {
-
 	if !f.thisDevice(p) {
 		return
 	}
@@ -367,13 +395,13 @@ func (f *Meater) onPeriphDisconnected(p gatt.Peripheral, err error) {
 
 	time.Sleep(100 * time.Millisecond)
 	f.setStatus(StateScanning, nil)
+
 	if err := f.btDevice.Scan([]gatt.UUID{gatt.MustParseUUID(dataService)}, false); err != nil {
 		f.logger.Warnf("failed to re-enable scanning after disconnect: %s", err)
 	}
 }
 
 func (f *Meater) thisDevice(p gatt.Peripheral) bool {
-
 	// Check if name and / or device ID have been overridden
 	if f.deviceID != "" && strings.EqualFold(p.ID(), f.deviceID) {
 		return true
@@ -393,6 +421,7 @@ func min(a, b int) int {
 	if a <= b {
 		return a
 	}
+
 	return b
 }
 
@@ -400,6 +429,7 @@ func max(a, b int) int {
 	if a >= b {
 		return a
 	}
+
 	return b
 }
 
@@ -456,4 +486,21 @@ func byteToInt(b0, b1 byte) int {
 
 func toCelsius(value int) float64 {
 	return (float64(value) + 8.0) / 16.0
+}
+
+func (info *ProbeInfo) parseFirmware(raw []byte) error {
+	parts := strings.Split(string(raw), "_")
+	if len(parts) != 2 {
+		return fmt.Errorf("failed to parse probe firmware / ID string (`%s`)", raw)
+	}
+
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return fmt.Errorf("failed to parse numeric probe ID (`%s`)", parts[1])
+	}
+
+	info.FirmwareVersion = parts[0]
+	info.ID = int(id)
+
+	return nil
 }
